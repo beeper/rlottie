@@ -94,12 +94,12 @@ static constexpr size_t kMaxLayerNodes = 100000;  // global render-node budget
 // bounds nested repeaters (repeater whose content contains another
 // repeater), since every copy at every nesting level draws from the same
 // shared budget.
-static constexpr size_t kMaxShapeContentBudget = 15000;
+static constexpr size_t kMaxShapeContentBudget = 24000;
 
 static renderer::Layer *createLayerItem(model::Layer *layerData,
                                         VArenaAlloc *allocator, int depth,
                                         size_t &nodeBudget,
-                                        ContentBudget &contentBudget)
+                                        size_t &contentBudget)
 {
     if (depth >= kMaxLayerDepth) {
         vWarning << "Max precomp nesting depth (" << kMaxLayerDepth << ") exceeded";
@@ -141,7 +141,7 @@ renderer::Composition::Composition(std::shared_ptr<model::Composition> model)
 {
     mModel = std::move(model);
     size_t nodeBudget = kMaxLayerNodes;
-    ContentBudget contentBudget{kMaxShapeContentBudget};
+    size_t contentBudget = kMaxShapeContentBudget;
     mRootLayer = createLayerItem(mModel->mRootLayer, &mAllocator, 0, nodeBudget,
                                  contentBudget);
     mRootLayer->setComplexContent(false);
@@ -510,7 +510,7 @@ void renderer::Layer::preprocess(const VRect &clip)
 
 renderer::CompLayer::CompLayer(model::Layer *layerModel, VArenaAlloc *allocator,
                                int depth, size_t &nodeBudget,
-                               ContentBudget &contentBudget)
+                               size_t &contentBudget)
     : renderer::Layer(layerModel)
 {
     if (!mLayerData->mChildren.empty())
@@ -845,19 +845,21 @@ static size_t contentItemCost(model::Object *contentData)
                                                  : kMaxPolyPoints;
         if (!std::isfinite(pts)) pts = kMaxPolyPoints;
         pts = std::min(std::max(pts, 1.0f), kMaxPolyPoints);
-        return size_t(pts);
+        size_t count = size_t(pts);
+        return data->mPolyType == model::Polystar::PolyType::Star ? count * 2 : count;
     }
     case model::Object::Type::Path: {
         auto *data = static_cast<model::Path *>(contentData);
+        size_t rawPoints = 0;
         if (data->mShape.isStatic()) {
-            return std::max<size_t>(1, data->mShape.value().mPoints.size());
+            rawPoints = data->mShape.value().mPoints.size();
+        } else {
+            for (const auto &frame : data->mShape.animation().frames_) {
+                rawPoints = std::max({rawPoints, frame.value_.start_.mPoints.size(),
+                                      frame.value_.end_.mPoints.size()});
+            }
         }
-        size_t maxPoints = 1;
-        for (const auto &frame : data->mShape.animation().frames_) {
-            maxPoints = std::max({maxPoints, frame.value_.start_.mPoints.size(),
-                                  frame.value_.end_.mPoints.size()});
-        }
-        return maxPoints;
+        return std::max<size_t>(1, (rawPoints + 2) / 3);
     }
     default:
         return 1;
@@ -866,7 +868,7 @@ static size_t contentItemCost(model::Object *contentData)
 
 static renderer::Object *createContentItem(model::Object *contentData,
                                            VArenaAlloc *  allocator,
-                                           ContentBudget &contentBudget)
+                                           size_t &       contentBudget)
 {
     switch (contentData->type()) {
     case model::Object::Type::Group: {
@@ -923,7 +925,7 @@ static renderer::Object *createContentItem(model::Object *contentData,
 
 renderer::ShapeLayer::ShapeLayer(model::Layer *layerData,
                                  VArenaAlloc * allocator,
-                                 ContentBudget &contentBudget)
+                                 size_t &      contentBudget)
     : renderer::Layer(layerData),
       mRoot(allocator->make<renderer::Group>(nullptr, allocator,
                                              contentBudget))
@@ -1045,14 +1047,14 @@ bool renderer::Stroke::resolveKeyPath(LOTKeyPath &keyPath, uint32_t depth,
 }
 
 renderer::Group::Group(model::Group *data, VArenaAlloc *allocator,
-                       ContentBudget &contentBudget)
+                       size_t &contentBudget)
     : mModel(data)
 {
     addChildren(data, allocator, contentBudget);
 }
 
 void renderer::Group::addChildren(model::Group *data, VArenaAlloc *allocator,
-                                  ContentBudget &contentBudget)
+                                  size_t &contentBudget)
 {
     if (!data) return;
 
@@ -1062,15 +1064,13 @@ void renderer::Group::addChildren(model::Group *data, VArenaAlloc *allocator,
     // as lottie model keeps it in front-to-back order.
     for (auto it = data->mChildren.crbegin(); it != data->mChildren.rend();
          ++it) {
-        if (contentBudget.charge) {
-            size_t cost = contentItemCost(*it);
-            if (cost > contentBudget.remaining) {
-                vWarning << "Max shape content budget ("
-                         << kMaxShapeContentBudget << ") exceeded, dropping content item";
-                continue;
-            }
-            contentBudget.remaining -= cost;
+        size_t cost = contentItemCost(*it);
+        if (cost > contentBudget) {
+            vWarning << "Max shape content budget ("
+                     << kMaxShapeContentBudget << ") exceeded, dropping content item";
+            continue;
         }
+        contentBudget -= cost;
 
         auto content = createContentItem(*it, allocator, contentBudget);
         if (content) {
@@ -1587,7 +1587,7 @@ void renderer::Trim::addPathItems(std::vector<renderer::Shape *> &list,
 }
 
 renderer::Repeater::Repeater(model::Repeater *data, VArenaAlloc *allocator,
-                             ContentBudget &contentBudget)
+                             size_t &contentBudget)
     : mRepeaterData(data)
 {
     assert(mRepeaterData->content());
@@ -1595,25 +1595,19 @@ renderer::Repeater::Repeater(model::Repeater *data, VArenaAlloc *allocator,
     int maxCopies = mRepeaterData->maxCopies();
 
 
-    const bool outerCharge = contentBudget.charge;
     for (int i = 0; i < maxCopies; i++) {
-        // the first copy is the content as authored; the rest are amplification
-        contentBudget.charge = outerCharge || i > 0;
-        if (contentBudget.charge) {
-            if (contentBudget.remaining == 0) {
-                vWarning << "Max shape content budget (" << kMaxShapeContentBudget
-                         << ") exceeded, clamping repeater copies to " << i;
-                break;
-            }
-            --contentBudget.remaining;  // charge for this copy's own group wrapper
+        if (contentBudget == 0) {
+            vWarning << "Max shape content budget (" << kMaxShapeContentBudget
+                     << ") exceeded, clamping repeater copies to " << i;
+            break;
         }
+        --contentBudget;  // charge for this copy's own group wrapper
 
         auto content = allocator->make<renderer::Group>(
             mRepeaterData->content(), allocator, contentBudget);
         // content->setParent(this);
         mContents.push_back(content);
     }
-    contentBudget.charge = outerCharge;
     mCopies = int(mContents.size());
 }
 

@@ -44,13 +44,6 @@ namespace rlottie {
 
 namespace internal {
 
-// Bounds the work a repeater can add. Only content inside a repeater copy
-// beyond the first is charged; content that appears once in the file is not.
-struct ContentBudget {
-    size_t remaining;
-    bool   charge{false};
-};
-
 template <class T>
 class VSpan {
 public:
@@ -282,7 +275,7 @@ protected:
 class CompLayer final : public Layer {
 public:
     CompLayer(model::Layer *layerData, VArenaAlloc *allocator, int depth,
-              size_t &nodeBudget, ContentBudget &contentBudget);
+              size_t &nodeBudget, size_t &contentBudget);
 
     void render(VPainter *painter, const VRle &mask, const VRle &matteRle,
                 SurfaceCache &cache) final;
@@ -327,7 +320,7 @@ class Group;
 class ShapeLayer final : public Layer {
 public:
     explicit ShapeLayer(model::Layer *layerData, VArenaAlloc *allocator,
-                        ContentBudget &contentBudget);
+                        size_t &contentBudget);
     DrawableList renderList() final;
     void         buildLayerNode() final;
     bool         resolveKeyPath(LOTKeyPath &keyPath, uint32_t depth,
@@ -388,9 +381,9 @@ class Group : public Object {
 public:
     Group() = default;
     explicit Group(model::Group *data, VArenaAlloc *allocator,
-                   ContentBudget &contentBudget);
+                   size_t &contentBudget);
     void addChildren(model::Group *data, VArenaAlloc *allocator,
-                     ContentBudget &contentBudget);
+                     size_t &contentBudget);
     void update(int frameNo, const VMatrix &parentMatrix, float parentAlpha,
                 const DirtyFlag &flag) override;
     void applyTrim();
@@ -629,7 +622,7 @@ private:
 class Repeater final : public Group {
 public:
     explicit Repeater(model::Repeater *data, VArenaAlloc *allocator,
-                      ContentBudget &contentBudget);
+                      size_t &contentBudget);
     void update(int frameNo, const VMatrix &parentMatrix, float parentAlpha,
                 const DirtyFlag &flag) final;
     void renderList(std::vector<VDrawable *> &list) final;
