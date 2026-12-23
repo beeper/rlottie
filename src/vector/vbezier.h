@@ -33,7 +33,7 @@ public:
     VPointF     pointAt(float t) const;
     float       angleAt(float t) const;
     VBezier     onInterval(float t0, float t1) const;
-    float       length() const;
+    float          length() const { return length(0); }
     static void coefficients(float t, float &a, float &b, float &c, float &d);
     static VBezier fromPoints(const VPointF &start, const VPointF &cp1,
                               const VPointF &cp2, const VPointF &end);
@@ -48,6 +48,7 @@ public:
     VPointF        pt4() const { return {x4, y4}; }
 
 private:
+    float   length(int depth) const;
     VPointF derivative(float t) const;
     float   x1, y1, x2, y2, x3, y3, x4, y4;
 };

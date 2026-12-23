@@ -29,11 +29,13 @@
 V_BEGIN_NAMESPACE
 
 static constexpr float tolerance = 0.1f;
+static constexpr size_t kMaxDashSegments = 2048;
 VDasher::VDasher(const float *dashArray, size_t size)
 {
     mDashArray = reinterpret_cast<const VDasher::Dash *>(dashArray);
     mArraySize = size / 2;
     if (size % 2) mDashOffset = dashArray[size - 1];
+    if (!std::isfinite(mDashOffset)) mDashOffset = 0.0f;
     mIndex = 0;
     mCurrentLength = 0;
     mDiscard = false;
@@ -41,6 +43,14 @@ VDasher::VDasher(const float *dashArray, size_t size)
     // segments or ZERO lengths gaps we could
     // optimize those usecase.
     for (size_t i = 0; i < mArraySize; i++) {
+        if (!std::isfinite(mDashArray[i].length) ||
+            !std::isfinite(mDashArray[i].gap) ||
+            mDashArray[i].length < 0.0f ||
+            mDashArray[i].gap < 0.0f) {
+            mNoLength = false;
+            mNoGap = true;
+            return;
+        }
         if (!vCompare(mDashArray[i].length, 0.0f))
             mNoLength = false;
         if (!vCompare(mDashArray[i].gap, 0.0f))
@@ -58,7 +68,12 @@ void VDasher::moveTo(const VPointF &p)
     if (!vCompare(mDashOffset, 0.0f)) {
         float totalLength = 0.0;
         for (size_t i = 0; i < mArraySize; i++) {
-            totalLength = mDashArray[i].length + mDashArray[i].gap;
+            totalLength += mDashArray[i].length + mDashArray[i].gap;
+        }
+        if (!std::isfinite(totalLength) || totalLength <= 0.0f) {
+            mCurrentLength = 0.0f;
+            mDiscard = true;
+            return;
         }
         float normalizeLen = std::fmod(mDashOffset, totalLength);
         if (normalizeLen < 0.0f) {
@@ -66,11 +81,13 @@ void VDasher::moveTo(const VPointF &p)
         }
         // now the length is less than total length and +ve
         // findout the current dash index , dashlength and gap.
+        bool matched = false;
         for (size_t i = 0; i < mArraySize; i++) {
             if (normalizeLen < mDashArray[i].length) {
                 mIndex = i;
                 mCurrentLength = mDashArray[i].length - normalizeLen;
                 mDiscard = false;
+                matched = true;
                 break;
             }
             normalizeLen -= mDashArray[i].length;
@@ -78,9 +95,15 @@ void VDasher::moveTo(const VPointF &p)
                 mIndex = i;
                 mCurrentLength = mDashArray[i].gap - normalizeLen;
                 mDiscard = true;
+                matched = true;
                 break;
             }
             normalizeLen -= mDashArray[i].gap;
+        }
+        if (!matched) {
+            mIndex = 0;
+            mCurrentLength = mDashArray[0].length;
+            mDiscard = false;
         }
     } else {
         mCurrentLength = mDashArray[mIndex].length;
@@ -101,41 +124,55 @@ void VDasher::addLine(const VPointF &p)
 
 void VDasher::updateActiveSegment()
 {
-    mStartNewSegment = true;
+    for (size_t tries = 0; tries < mArraySize * 2; ++tries) {
+        mStartNewSegment = true;
 
-    if (mDiscard) {
-        mDiscard = false;
-        mIndex = (mIndex + 1) % mArraySize;
-        mCurrentLength = mDashArray[mIndex].length;
-    } else {
-        mDiscard = true;
-        mCurrentLength = mDashArray[mIndex].gap;
+        if (mDiscard) {
+            mDiscard = false;
+            mIndex = (mIndex + 1) % mArraySize;
+            mCurrentLength = mDashArray[mIndex].length;
+        } else {
+            mDiscard = true;
+            mCurrentLength = mDashArray[mIndex].gap;
+        }
+        if (!vIsZero(mCurrentLength)) return;
     }
-    if (vIsZero(mCurrentLength)) updateActiveSegment();
+    mCurrentLength = 0.0f;
+    mDiscard = true;
 }
 
 void VDasher::lineTo(const VPointF &p)
 {
+    if (mSegmentCount >= kMaxDashSegments || mCurrentLength <= 0.0f) {
+        mCurPt = p;
+        return;
+    }
     VLine left, right;
     VLine line(mCurPt, p);
     float length = line.length();
+    if (!std::isfinite(length) || length <= 0.0f) {
+        mCurPt = p;
+        return;
+    }
 
     if (length <= mCurrentLength) {
         mCurrentLength -= length;
         addLine(p);
     } else {
-        while (length > mCurrentLength) {
+        while (length > mCurrentLength && mSegmentCount < kMaxDashSegments) {
+            ++mSegmentCount;
             length -= mCurrentLength;
             line.splitAtLength(mCurrentLength, left, right);
 
             addLine(left.p2());
             updateActiveSegment();
+            if (mCurrentLength <= 0.0f) break;
 
             line = right;
             mCurPt = line.p1();
         }
         // handle remainder
-        if (length > tolerance) {
+        if (mSegmentCount < kMaxDashSegments && length > tolerance) {
             mCurrentLength -= length;
             addLine(line.p2());
         }
@@ -159,26 +196,36 @@ void VDasher::addCubic(const VPointF &cp1, const VPointF &cp2, const VPointF &e)
 
 void VDasher::cubicTo(const VPointF &cp1, const VPointF &cp2, const VPointF &e)
 {
+    if (mSegmentCount >= kMaxDashSegments || mCurrentLength <= 0.0f) {
+        mCurPt = e;
+        return;
+    }
     VBezier left, right;
     VBezier b = VBezier::fromPoints(mCurPt, cp1, cp2, e);
     float   bezLen = b.length();
+    if (!std::isfinite(bezLen) || bezLen <= 0.0f) {
+        mCurPt = e;
+        return;
+    }
 
     if (bezLen <= mCurrentLength) {
         mCurrentLength -= bezLen;
         addCubic(cp1, cp2, e);
     } else {
-        while (bezLen > mCurrentLength) {
+        while (bezLen > mCurrentLength && mSegmentCount < kMaxDashSegments) {
+            ++mSegmentCount;
             bezLen -= mCurrentLength;
             b.splitAtLength(mCurrentLength, &left, &right);
 
             addCubic(left.pt2(), left.pt3(), left.pt4());
             updateActiveSegment();
+            if (mCurrentLength <= 0.0f) break;
 
             b = right;
             mCurPt = b.pt1();
         }
         // handle remainder
-        if (bezLen > tolerance) {
+        if (mSegmentCount < kMaxDashSegments && bezLen > tolerance) {
             mCurrentLength -= bezLen;
             addCubic(b.pt2(), b.pt3(), b.pt4());
         }
@@ -194,11 +241,13 @@ void VDasher::dashHelper(const VPath &path, VPath &result)
     mResult = &result;
     mResult->reserve(path.points().size(), path.elements().size());
     mIndex = 0;
+    mSegmentCount = 0;
     const std::vector<VPath::Element> &elms = path.elements();
     const std::vector<VPointF> &       pts = path.points();
     const VPointF *                    ptPtr = pts.data();
 
     for (auto &i : elms) {
+        if (mSegmentCount >= kMaxDashSegments) break;
         switch (i) {
         case VPath::Element::MoveTo: {
             moveTo(*ptPtr++);

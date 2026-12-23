@@ -173,7 +173,7 @@ public:
  */
 class LayerMask {
 public:
-    explicit LayerMask(model::Layer *layerData);
+    LayerMask(model::Layer *layerData, size_t &contentBudget);
     void update(int frameNo, const VMatrix &parentMatrix, float parentAlpha,
                 const DirtyFlag &flag);
     bool isStatic() const { return mStatic; }
@@ -216,7 +216,7 @@ class Layer {
 public:
     virtual ~Layer() = default;
     Layer &operator=(Layer &&) noexcept = delete;
-    Layer(model::Layer *layerData);
+    Layer(model::Layer *layerData, size_t &contentBudget);
     int          id() const { return mLayerData->id(); }
     int          parentId() const { return mLayerData->parentId(); }
     void         setParentLayer(Layer *parent) { mParentLayer = parent; }
@@ -275,7 +275,7 @@ protected:
 class CompLayer final : public Layer {
 public:
     CompLayer(model::Layer *layerData, VArenaAlloc *allocator, int depth,
-              size_t &nodeBudget, size_t &contentBudget);
+              size_t &nodeBudget, size_t &contentBudget, size_t &paintBudget);
 
     void render(VPainter *painter, const VRle &mask, const VRle &matteRle,
                 SurfaceCache &cache) final;
@@ -301,7 +301,7 @@ private:
 
 class SolidLayer final : public Layer {
 public:
-    explicit SolidLayer(model::Layer *layerData);
+    SolidLayer(model::Layer *layerData, size_t &contentBudget);
     void         buildLayerNode() final;
     DrawableList renderList() final;
 
@@ -319,8 +319,8 @@ class Group;
 
 class ShapeLayer final : public Layer {
 public:
-    explicit ShapeLayer(model::Layer *layerData, VArenaAlloc *allocator,
-                        size_t &contentBudget);
+    ShapeLayer(model::Layer *layerData, VArenaAlloc *allocator,
+               size_t &contentBudget, size_t &paintBudget);
     DrawableList renderList() final;
     void         buildLayerNode() final;
     bool         resolveKeyPath(LOTKeyPath &keyPath, uint32_t depth,
@@ -337,7 +337,7 @@ protected:
 
 class NullLayer final : public Layer {
 public:
-    explicit NullLayer(model::Layer *layerData);
+    NullLayer(model::Layer *layerData, size_t &contentBudget);
 
 protected:
     void preprocessStage(const VRect &) final {}
@@ -346,7 +346,7 @@ protected:
 
 class ImageLayer final : public Layer {
 public:
-    explicit ImageLayer(model::Layer *layerData);
+    ImageLayer(model::Layer *layerData, size_t &contentBudget);
     void         buildLayerNode() final;
     DrawableList renderList() final;
 
@@ -387,8 +387,8 @@ public:
     void update(int frameNo, const VMatrix &parentMatrix, float parentAlpha,
                 const DirtyFlag &flag) override;
     void applyTrim();
-    void processTrimItems(std::vector<Shape *> &list);
-    void processPaintItems(std::vector<Shape *> &list);
+    void processTrimItems(std::vector<Shape *> &list, size_t &paintBudget);
+    void processPaintItems(std::vector<Shape *> &list, size_t &paintBudget);
     void renderList(std::vector<VDrawable *> &list) override;
     Object::Type   type() const final { return Object::Type::Group; }
     const VMatrix &matrix() const { return mMatrix; }
@@ -425,6 +425,8 @@ public:
     bool   staticPath() const { return mStaticPath; }
     void   setParent(Group *parent) { mParent = parent; }
     Group *parent() const { return mParent; }
+    void   setCost(size_t cost) { mCost = cost; }
+    size_t cost() const { return mCost; }
 
 protected:
     virtual void updatePath(VPath &path, int frameNo) = 0;
@@ -442,6 +444,7 @@ private:
     Group *mParent{nullptr};
     VPath  mLocalPath;
     VPath  mTemp;
+    size_t mCost{1};
     int    mFrameNo{-1};
     bool   mDirtyPath{true};
     bool   mStaticPath;
@@ -513,7 +516,8 @@ private:
 class Paint : public Object {
 public:
     Paint(bool staticContent);
-    void addPathItems(std::vector<Shape *> &list, size_t startOffset);
+    void addPathItems(std::vector<Shape *> &list, size_t startOffset,
+                      size_t &paintBudget);
     void update(int frameNo, const VMatrix &parentMatrix, float parentAlpha,
                 const DirtyFlag &flag) override;
     void renderList(std::vector<VDrawable *> &list) final;
@@ -593,7 +597,8 @@ public:
                 const DirtyFlag &flag) final;
     Object::Type type() const final { return Object::Type::Trim; }
     void         update();
-    void         addPathItems(std::vector<Shape *> &list, size_t startOffset);
+    void         addPathItems(std::vector<Shape *> &list, size_t startOffset,
+                              size_t &paintBudget);
 
 protected:
     bool resolveKeyPath(LOTKeyPath &keyPath, uint32_t depth,

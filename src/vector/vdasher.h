@@ -54,6 +54,7 @@ private:
     float                mCurrentLength;
     float                mDashOffset{0};
     VPath               *mResult{nullptr};
+    size_t               mSegmentCount{0};
     bool                 mDiscard{false};
     bool                 mStartNewSegment{true};
     bool                 mNoLength{true};

@@ -41,7 +41,9 @@ VBezier VBezier::fromPoints(const VPointF &p1, const VPointF &p2,
     return b;
 }
 
-float VBezier::length() const
+static constexpr int kMaxBezierLengthDepth = 10;
+
+float VBezier::length(int depth) const
 {
     const auto len = VLine::length(x1, y1, x2, y2) +
                      VLine::length(x2, y2, x3, y3) +
@@ -49,10 +51,12 @@ float VBezier::length() const
 
     const auto chord = VLine::length(x1, y1, x4, y4);
 
-    if ((len - chord) > 0.01) {
+    if (!std::isfinite(len) || !std::isfinite(chord)) return 0.0f;
+
+    if (depth < kMaxBezierLengthDepth && (len - chord) > 0.01f) {
         VBezier left, right;
         split(&left, &right);
-        return left.length() + right.length();
+        return left.length(depth + 1) + right.length(depth + 1);
     }
 
     return len;
@@ -76,26 +80,28 @@ float VBezier::tAtLength(float l, float totalLength) const
 {
     float       t = 1.0;
     const float error = 0.01f;
+    if (!std::isfinite(l) || !std::isfinite(totalLength) || totalLength <= 0.0f) return 0.0f;
     if (l > totalLength || vCompare(l, totalLength)) return t;
 
     t *= 0.5;
 
     float lastBigger = 1.0;
-    for (int num = 0; num < 100500; num++) {
+    for (int num = 0; num < 32; num++) {
         VBezier right = *this;
         VBezier left;
         right.parameterSplitLeft(t, &left);
         float lLen = left.length();
         if (fabs(lLen - l) < error) return t;
 
+        float prevT = t;
         if (lLen < l) {
             t += (lastBigger - t) * 0.5f;
         } else {
             lastBigger = t;
             t -= t * 0.5f;
         }
+        if (t == prevT) return t;
     }
-    vWarning << "no convergence";
     return t;
 }
 

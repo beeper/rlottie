@@ -373,6 +373,9 @@ struct VRleTask {
     {
         if (mPath.points().size() > SHRT_MAX ||
             mPath.points().size() + mPath.segments() > SHRT_MAX) {
+            mRle.unsafe().reset();
+            mPath = VPath();
+            mRle.notify();
             return;
         }
 

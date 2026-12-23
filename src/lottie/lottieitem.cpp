@@ -83,23 +83,30 @@ static bool trimProp(rlottie::Property prop)
     }
 }
 
-static constexpr int    kMaxLayerDepth = 32;      // precomp nesting-depth limit
-static constexpr size_t kMaxLayerNodes = 100000;  // global render-node budget
-
-// Global weighted-cost budget shared across a whole composition's shape /
-// repeater content tree. Each constructed content node (group, paint,
-// repeater copy) charges at least 1 unit, and point-heavy shapes (polystar,
-// custom path) charge their actual point count. This bounds the
-// copies x points-per-shape amplification a repeater can produce, and also
-// bounds nested repeaters (repeater whose content contains another
-// repeater), since every copy at every nesting level draws from the same
-// shared budget.
+static constexpr int    kMaxLayerDepth = 32;
+static constexpr size_t kMaxLayerNodes = 10000;
 static constexpr size_t kMaxShapeContentBudget = 24000;
+static constexpr size_t kMaxShapePaintBudget = 48000;
+
+static size_t pathVertexCost(const model::Property<model::PathData> &shape)
+{
+    size_t rawPoints = 0;
+    if (shape.isStatic()) {
+        rawPoints = shape.value().mPoints.size();
+    } else {
+        for (const auto &frame : shape.animation().frames_) {
+            rawPoints = std::max({rawPoints, frame.value_.start_.mPoints.size(),
+                                  frame.value_.end_.mPoints.size()});
+        }
+    }
+    return std::max<size_t>(1, (rawPoints + 2) / 3);
+}
 
 static renderer::Layer *createLayerItem(model::Layer *layerData,
                                         VArenaAlloc *allocator, int depth,
                                         size_t &nodeBudget,
-                                        size_t &contentBudget)
+                                        size_t &contentBudget,
+                                        size_t &paintBudget)
 {
     if (depth >= kMaxLayerDepth) {
         vWarning << "Max precomp nesting depth (" << kMaxLayerDepth << ") exceeded";
@@ -115,20 +122,20 @@ static renderer::Layer *createLayerItem(model::Layer *layerData,
     case model::Layer::Type::Precomp: {
         return allocator->make<renderer::CompLayer>(layerData, allocator,
                                                     depth + 1, nodeBudget,
-                                                    contentBudget);
+                                                    contentBudget, paintBudget);
     }
     case model::Layer::Type::Solid: {
-        return allocator->make<renderer::SolidLayer>(layerData);
+        return allocator->make<renderer::SolidLayer>(layerData, contentBudget);
     }
     case model::Layer::Type::Shape: {
         return allocator->make<renderer::ShapeLayer>(layerData, allocator,
-                                                      contentBudget);
+                                                     contentBudget, paintBudget);
     }
     case model::Layer::Type::Null: {
-        return allocator->make<renderer::NullLayer>(layerData);
+        return allocator->make<renderer::NullLayer>(layerData, contentBudget);
     }
     case model::Layer::Type::Image: {
-        return allocator->make<renderer::ImageLayer>(layerData);
+        return allocator->make<renderer::ImageLayer>(layerData, contentBudget);
     }
     default:
         return nullptr;
@@ -142,8 +149,9 @@ renderer::Composition::Composition(std::shared_ptr<model::Composition> model)
     mModel = std::move(model);
     size_t nodeBudget = kMaxLayerNodes;
     size_t contentBudget = kMaxShapeContentBudget;
+    size_t paintBudget = kMaxShapePaintBudget;
     mRootLayer = createLayerItem(mModel->mRootLayer, &mAllocator, 0, nodeBudget,
-                                 contentBudget);
+                                 contentBudget, paintBudget);
     mRootLayer->setComplexContent(false);
     mViewSize = mModel->size();
 }
@@ -307,13 +315,20 @@ void renderer::LayerMask::preprocess(const VRect &clip)
     }
 }
 
-renderer::LayerMask::LayerMask(model::Layer *layerData)
+renderer::LayerMask::LayerMask(model::Layer *layerData, size_t &contentBudget)
 {
     if (!layerData->mExtra) return;
 
-    mMasks.reserve(layerData->mExtra->mMasks.size());
+    mMasks.reserve(std::min(layerData->mExtra->mMasks.size(), contentBudget));
 
     for (auto &i : layerData->mExtra->mMasks) {
+        size_t cost = pathVertexCost(i->mShape);
+        if (cost > contentBudget) {
+            vWarning << "Max shape content budget (" << kMaxShapeContentBudget
+                     << ") exceeded, dropping layer mask";
+            continue;
+        }
+        contentBudget -= cost;
         mMasks.emplace_back(i);
         mStatic &= i->isStatic();
     }
@@ -380,10 +395,12 @@ VRle renderer::LayerMask::maskRle(const VRect &clipRect)
     return mRle;
 }
 
-renderer::Layer::Layer(model::Layer *layerData) : mLayerData(layerData)
+renderer::Layer::Layer(model::Layer *layerData, size_t &contentBudget)
+    : mLayerData(layerData)
 {
     if (mLayerData->mHasMask)
-        mLayerMask = std::make_unique<renderer::LayerMask>(mLayerData);
+        mLayerMask =
+            std::make_unique<renderer::LayerMask>(mLayerData, contentBudget);
 }
 
 bool renderer::Layer::resolveKeyPath(LOTKeyPath &keyPath, uint32_t depth,
@@ -510,11 +527,11 @@ void renderer::Layer::preprocess(const VRect &clip)
 
 renderer::CompLayer::CompLayer(model::Layer *layerModel, VArenaAlloc *allocator,
                                int depth, size_t &nodeBudget,
-                               size_t &contentBudget)
-    : renderer::Layer(layerModel)
+                               size_t &contentBudget, size_t &paintBudget)
+    : renderer::Layer(layerModel, contentBudget)
 {
     if (!mLayerData->mChildren.empty())
-        mLayers.reserve(mLayerData->mChildren.size());
+        mLayers.reserve(std::min(mLayerData->mChildren.size(), nodeBudget));
 
     // 1. keep the layer in back-to-front order.
     // as lottie model keeps the data in front-toback-order.
@@ -523,7 +540,7 @@ renderer::CompLayer::CompLayer(model::Layer *layerModel, VArenaAlloc *allocator,
         if ((*it)->type() != model::Object::Type::Layer) continue;
         auto model = static_cast<model::Layer *>(*it);
         auto item = createLayerItem(model, allocator, depth, nodeBudget,
-                                    contentBudget);
+                                    contentBudget, paintBudget);
         if (item) mLayers.push_back(item);
     }
 
@@ -745,8 +762,8 @@ void renderer::CompLayer::preprocessStage(const VRect &clip)
     }
 }
 
-renderer::SolidLayer::SolidLayer(model::Layer *layerData)
-    : renderer::Layer(layerData)
+renderer::SolidLayer::SolidLayer(model::Layer *layerData, size_t &contentBudget)
+    : renderer::Layer(layerData, contentBudget)
 {
     mDrawableList = &mRenderNode;
 }
@@ -781,8 +798,8 @@ renderer::DrawableList renderer::SolidLayer::renderList()
     return {&mDrawableList, 1};
 }
 
-renderer::ImageLayer::ImageLayer(model::Layer *layerData)
-    : renderer::Layer(layerData)
+renderer::ImageLayer::ImageLayer(model::Layer *layerData, size_t &contentBudget)
+    : renderer::Layer(layerData, contentBudget)
 {
     mDrawableList = &mRenderNode;
 
@@ -824,17 +841,12 @@ renderer::DrawableList renderer::ImageLayer::renderList()
     return {&mDrawableList, 1};
 }
 
-renderer::NullLayer::NullLayer(model::Layer *layerData)
-    : renderer::Layer(layerData)
+renderer::NullLayer::NullLayer(model::Layer *layerData, size_t &contentBudget)
+    : renderer::Layer(layerData, contentBudget)
 {
 }
 void renderer::NullLayer::updateContent() {}
 
-// Weighted cost of a single content item against kMaxShapeContentBudget.
-// Point-heavy shapes (polystar/polygon, custom path) charge their actual
-// point count (worst case MAX_POLY_POINTS for animated polystars, since the
-// per-frame value isn't known yet); everything else is a cheap wrapper/paint
-// node and charges a flat 1.
 static size_t contentItemCost(model::Object *contentData)
 {
     constexpr float kMaxPolyPoints = 1024.0f;
@@ -845,21 +857,12 @@ static size_t contentItemCost(model::Object *contentData)
                                                  : kMaxPolyPoints;
         if (!std::isfinite(pts)) pts = kMaxPolyPoints;
         pts = std::min(std::max(pts, 1.0f), kMaxPolyPoints);
-        size_t count = size_t(pts);
+        size_t count = size_t(std::ceil(pts));
         return data->mPolyType == model::Polystar::PolyType::Star ? count * 2 : count;
     }
     case model::Object::Type::Path: {
         auto *data = static_cast<model::Path *>(contentData);
-        size_t rawPoints = 0;
-        if (data->mShape.isStatic()) {
-            rawPoints = data->mShape.value().mPoints.size();
-        } else {
-            for (const auto &frame : data->mShape.animation().frames_) {
-                rawPoints = std::max({rawPoints, frame.value_.start_.mPoints.size(),
-                                      frame.value_.end_.mPoints.size()});
-            }
-        }
-        return std::max<size_t>(1, (rawPoints + 2) / 3);
+        return pathVertexCost(data->mShape);
     }
     default:
         return 1;
@@ -925,19 +928,20 @@ static renderer::Object *createContentItem(model::Object *contentData,
 
 renderer::ShapeLayer::ShapeLayer(model::Layer *layerData,
                                  VArenaAlloc * allocator,
-                                 size_t &      contentBudget)
-    : renderer::Layer(layerData),
+                                 size_t &      contentBudget,
+                                 size_t &      paintBudget)
+    : renderer::Layer(layerData, contentBudget),
       mRoot(allocator->make<renderer::Group>(nullptr, allocator,
                                              contentBudget))
 {
     mRoot->addChildren(layerData, allocator, contentBudget);
 
     std::vector<renderer::Shape *> list;
-    mRoot->processPaintItems(list);
+    mRoot->processPaintItems(list, paintBudget);
 
     if (layerData->hasPathOperator()) {
         list.clear();
-        mRoot->processTrimItems(list);
+        mRoot->processTrimItems(list, paintBudget);
     }
 }
 
@@ -1058,7 +1062,8 @@ void renderer::Group::addChildren(model::Group *data, VArenaAlloc *allocator,
 {
     if (!data) return;
 
-    if (!data->mChildren.empty()) mContents.reserve(data->mChildren.size());
+    if (!data->mChildren.empty())
+        mContents.reserve(std::min(data->mChildren.size(), contentBudget));
 
     // keep the content in back-to-front order.
     // as lottie model keeps it in front-to-back order.
@@ -1074,6 +1079,9 @@ void renderer::Group::addChildren(model::Group *data, VArenaAlloc *allocator,
 
         auto content = createContentItem(*it, allocator, contentBudget);
         if (content) {
+            if (content->type() == renderer::Object::Type::Shape) {
+                static_cast<renderer::Shape *>(content)->setCost(cost);
+            }
             mContents.push_back(content);
         }
     }
@@ -1136,7 +1144,8 @@ void renderer::Group::renderList(std::vector<VDrawable *> &list)
     }
 }
 
-void renderer::Group::processPaintItems(std::vector<renderer::Shape *> &list)
+void renderer::Group::processPaintItems(std::vector<renderer::Shape *> &list,
+                                        size_t &paintBudget)
 {
     size_t curOpCount = list.size();
     for (auto i = mContents.rbegin(); i != mContents.rend(); ++i) {
@@ -1149,12 +1158,13 @@ void renderer::Group::processPaintItems(std::vector<renderer::Shape *> &list)
             break;
         }
         case renderer::Object::Type::Paint: {
-            static_cast<renderer::Paint *>(content)->addPathItems(list,
-                                                                  curOpCount);
+            static_cast<renderer::Paint *>(content)->addPathItems(
+                list, curOpCount, paintBudget);
             break;
         }
         case renderer::Object::Type::Group: {
-            static_cast<renderer::Group *>(content)->processPaintItems(list);
+            static_cast<renderer::Group *>(content)->processPaintItems(
+                list, paintBudget);
             break;
         }
         default:
@@ -1163,7 +1173,8 @@ void renderer::Group::processPaintItems(std::vector<renderer::Shape *> &list)
     }
 }
 
-void renderer::Group::processTrimItems(std::vector<renderer::Shape *> &list)
+void renderer::Group::processTrimItems(std::vector<renderer::Shape *> &list,
+                                       size_t &paintBudget)
 {
     size_t curOpCount = list.size();
     for (auto i = mContents.rbegin(); i != mContents.rend(); ++i) {
@@ -1175,12 +1186,13 @@ void renderer::Group::processTrimItems(std::vector<renderer::Shape *> &list)
             break;
         }
         case renderer::Object::Type::Trim: {
-            static_cast<renderer::Trim *>(content)->addPathItems(list,
-                                                                 curOpCount);
+            static_cast<renderer::Trim *>(content)->addPathItems(
+                list, curOpCount, paintBudget);
             break;
         }
         case renderer::Object::Type::Group: {
-            static_cast<renderer::Group *>(content)->processTrimItems(list);
+            static_cast<renderer::Group *>(content)->processTrimItems(
+                list, paintBudget);
             break;
         }
         default:
@@ -1364,10 +1376,21 @@ void renderer::Paint::renderList(std::vector<VDrawable *> &list)
 }
 
 void renderer::Paint::addPathItems(std::vector<renderer::Shape *> &list,
-                                   size_t                          startOffset)
+                                   size_t                          startOffset,
+                                   size_t &                        paintBudget)
 {
-    std::copy(list.begin() + startOffset, list.end(),
-              back_inserter(mPathItems));
+    const bool dashed = mDrawable.mType == VDrawable::Type::StrokeWithDash;
+    for (size_t i = startOffset; i < list.size(); ++i) {
+        size_t cost = list[i]->cost();
+        if (dashed) cost = std::max<size_t>(cost, 64);
+        if (cost > paintBudget) {
+            vWarning << "Max shape paint budget (" << kMaxShapePaintBudget
+                     << ") exceeded, dropping painted shape";
+            continue;
+        }
+        paintBudget -= cost;
+        mPathItems.push_back(list[i]);
+    }
 }
 
 renderer::Fill::Fill(model::Fill *data)
@@ -1580,10 +1603,19 @@ void renderer::Trim::update()
 }
 
 void renderer::Trim::addPathItems(std::vector<renderer::Shape *> &list,
-                                  size_t                          startOffset)
+                                  size_t                          startOffset,
+                                  size_t &                        paintBudget)
 {
-    std::copy(list.begin() + startOffset, list.end(),
-              back_inserter(mPathItems));
+    for (size_t i = startOffset; i < list.size(); ++i) {
+        size_t cost = list[i]->cost();
+        if (cost > paintBudget) {
+            vWarning << "Max shape paint budget (" << kMaxShapePaintBudget
+                     << ") exceeded, dropping trimmed shape";
+            continue;
+        }
+        paintBudget -= cost;
+        mPathItems.push_back(list[i]);
+    }
 }
 
 renderer::Repeater::Repeater(model::Repeater *data, VArenaAlloc *allocator,
