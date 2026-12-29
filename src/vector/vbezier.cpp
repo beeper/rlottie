@@ -86,7 +86,7 @@ float VBezier::tAtLength(float l, float totalLength) const
     t *= 0.5;
 
     float lastBigger = 1.0;
-    for (int num = 0; num < 32; num++) {
+    for (int num = 0; num < 512; num++) {
         VBezier right = *this;
         VBezier left;
         right.parameterSplitLeft(t, &left);
